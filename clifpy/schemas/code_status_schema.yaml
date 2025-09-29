@@ -1,6 +1,6 @@
 table_name: code_status
 composite_keys:
-- hospitalization_id
+- patient_id
 - start_dttm
 - code_status_category
 columns:
