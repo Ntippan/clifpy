@@ -12,12 +12,92 @@ import numpy as np
 from datetime import datetime
 import os
 import re
+import yaml
 from typing import List, Dict, Optional, Union
 from tqdm import tqdm
 import logging
 
-# Set up logging
-logger = logging.getLogger(__name__)
+# Set up logging - use centralized logger
+logger = logging.getLogger('clifpy.utils.wide_dataset')
+
+# Global config cache
+_WIDE_TABLES_CONFIG = None
+
+
+def _load_wide_tables_config() -> Dict:
+    """
+    Load wide tables configuration from YAML file.
+    Config is cached globally to avoid repeated file I/O.
+
+    Returns
+    -------
+    Dict
+        Configuration dictionary with table metadata
+    """
+    global _WIDE_TABLES_CONFIG
+
+    if _WIDE_TABLES_CONFIG is None:
+        # Get path to config file relative to this module
+        config_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            'schemas',
+            'wide_tables_config.yaml'
+        )
+
+        if not os.path.exists(config_path):
+            raise FileNotFoundError(
+                f"Wide tables config not found at: {config_path}\n"
+                "Please ensure clifpy/schemas/wide_tables_config.yaml exists."
+            )
+
+        with open(config_path, 'r') as f:
+            _WIDE_TABLES_CONFIG = yaml.safe_load(f)
+
+    return _WIDE_TABLES_CONFIG
+
+
+def _get_supported_tables(table_type: Optional[str] = None) -> List[str]:
+    """
+    Get list of supported tables from config.
+
+    Parameters
+    ----------
+    table_type : str, optional
+        Filter by table type: 'pivot', 'wide', 'base', or None for all
+
+    Returns
+    -------
+    List[str]
+        List of supported table names
+    """
+    config = _load_wide_tables_config()
+    tables = config.get('tables', {})
+
+    supported = []
+    for table_name, table_config in tables.items():
+        if table_config.get('supported', False):
+            if table_type is None or table_config.get('type') == table_type:
+                supported.append(table_name)
+
+    return supported
+
+
+def _get_table_config(table_name: str) -> Optional[Dict]:
+    """
+    Get configuration for a specific table.
+
+    Parameters
+    ----------
+    table_name : str
+        Name of the table
+
+    Returns
+    -------
+    Dict or None
+        Table configuration dictionary, or None if not found
+    """
+    config = _load_wide_tables_config()
+    return config.get('tables', {}).get(table_name)
 
 
 def create_wide_dataset(
@@ -47,9 +127,27 @@ def create_wide_dataset(
     optional_tables : List[str], optional
         DEPRECATED - use category_filters to specify tables
     category_filters : Dict[str, List[str]], optional
-        Dict specifying which categories to include for each table
-        Keys are table names, values are lists of categories to filter
-        Table presence in this dict determines if it will be loaded
+        Dict specifying filtering/selection for each table. Behavior differs by table type:
+
+        **PIVOT TABLES** (narrow to wide conversion):
+        - Values are **category values** to filter and pivot into columns
+        - Example: {'vitals': ['heart_rate', 'sbp', 'spo2'],
+                    'labs': ['hemoglobin', 'sodium', 'creatinine']}
+        - Acceptable values come from the category column's permissible values
+          defined in each table's schema file (clifpy/schemas/*_schema.yaml)
+
+        **WIDE TABLES** (already in wide format):
+        - Values are **column names** to keep from the table
+        - Example: {'respiratory_support': ['device_category', 'fio2_set', 'peep_set']}
+        - Acceptable values are any column names from the table schema
+
+        **Supported tables and their types are defined in:**
+        clifpy/schemas/wide_tables_config.yaml
+
+        Table presence in this dict determines if it will be loaded.
+        For complete lists of acceptable category values, see:
+        - Table schemas: clifpy/schemas/*_schema.yaml
+        - Wide dataset config: clifpy/schemas/wide_tables_config.yaml
     sample : bool, default=False
         if True, randomly select 20 hospitalizations
     hospitalization_ids : List[str], optional
@@ -82,9 +180,10 @@ def create_wide_dataset(
     pd.DataFrame or None
         DataFrame if return_dataframe=True, None otherwise
     """
-    
-    print("\nPhase 4: Wide Dataset Processing (utility function)")
-    print("  4.1: Starting wide dataset creation...")
+
+
+    logger.info("Phase 4: Wide Dataset Processing (utility function)")
+    logger.debug("  4.1: Starting wide dataset creation")
 
     # Validate cohort_df if provided
     if cohort_df is not None:
@@ -92,31 +191,30 @@ def create_wide_dataset(
         missing_cols = [col for col in required_cols if col not in cohort_df.columns]
         if missing_cols:
             raise ValueError(f"cohort_df must contain columns: {required_cols}. Missing: {missing_cols}")
-        
+
         # Ensure hospitalization_id is string type to match with other tables
         cohort_df['hospitalization_id'] = cohort_df['hospitalization_id'].astype(str)
-        
+
         # Ensure time columns are datetime
         for time_col in ['start_time', 'end_time']:
             if not pd.api.types.is_datetime64_any_dtype(cohort_df[time_col]):
                 cohort_df[time_col] = pd.to_datetime(cohort_df[time_col])
-        
-        print("  === SPECIAL: COHORT TIME WINDOW FILTERING ===")
-        print(f"       - Processing {len(cohort_df)} hospitalizations with time windows")
-        print(f"       - Ensuring datetime types for start_time, end_time")
-        print("")
+
+        logger.info("  === SPECIAL: COHORT TIME WINDOW FILTERING ===")
+        logger.info(f"       - Processing {len(cohort_df)} hospitalizations with time windows")
+        logger.debug(f"       - Ensuring datetime types for start_time, end_time")
     
-    # Define tables that need pivoting vs those already wide
-    PIVOT_TABLES = ['vitals', 'labs', 'medication_admin_continuous', 'medication_admin_intermittent', 'patient_assessments']
-    WIDE_TABLES = ['respiratory_support']
-    
+    # Get table types from config
+    PIVOT_TABLES = _get_supported_tables(table_type='pivot')
+    WIDE_TABLES = _get_supported_tables(table_type='wide')
+
     # Determine which tables to load from category_filters
     if category_filters is None:
         category_filters = {}
     
     # For backward compatibility with optional_tables
     if optional_tables and not category_filters:
-        print("Warning: optional_tables parameter is deprecated. Converting to category_filters format.")
+        logger.warning("optional_tables parameter is deprecated. Converting to category_filters format")
         category_filters = {table: [] for table in optional_tables}
     
     tables_to_load = list(category_filters.keys())
@@ -133,30 +231,32 @@ def create_wide_dataset(
     
     # Use context manager for connection
     with duckdb.connect(':memory:', config=conn_config) as conn:
+        # Preserve timezone from clif_instance configuration
+        conn.execute(f"SET timezone = '{clif_instance.timezone}'")
         # Set additional optimization settings
         conn.execute("SET preserve_insertion_order = false")
         
         # Get hospitalization IDs to process
         hospitalization_df = clif_instance.hospitalization.df.copy()
-        
+
         if hospitalization_ids is not None:
-            print(f"Filtering to specific hospitalization IDs: {len(hospitalization_ids)} encounters")
+            logger.info(f"Filtering to specific hospitalization IDs: {len(hospitalization_ids)} encounters")
             required_ids = hospitalization_ids
         elif cohort_df is not None:
             # Use hospitalization IDs from cohort_df
             required_ids = cohort_df['hospitalization_id'].unique().tolist()
-            print(f"Using {len(required_ids)} hospitalization IDs from cohort_df")
+            logger.info(f"Using {len(required_ids)} hospitalization IDs from cohort_df")
         elif sample:
-            print("Sampling 20 random hospitalizations...")
+            logger.info("Sampling 20 random hospitalizations")
             all_ids = hospitalization_df['hospitalization_id'].unique()
             required_ids = np.random.choice(all_ids, size=min(20, len(all_ids)), replace=False).tolist()
-            print(f"Selected {len(required_ids)} hospitalizations for sampling")
+            logger.info(f"Selected {len(required_ids)} hospitalizations for sampling")
         else:
             required_ids = hospitalization_df['hospitalization_id'].unique().tolist()
-            print(f"Processing all {len(required_ids)} hospitalizations")
-        
+            logger.info(f"Processing all {len(required_ids)} hospitalizations")
+
         # Filter all base tables by required IDs immediately
-        print("\nLoading and filtering base tables...")
+        logger.info("Loading and filtering base tables")
         # Only keep required columns from hospitalization table
         hosp_required_cols = ['hospitalization_id', 'patient_id', 'age_at_admission']
         hosp_available_cols = [col for col in hosp_required_cols if col in hospitalization_df.columns]
@@ -178,33 +278,33 @@ def create_wide_dataset(
                 on='hospitalization_id',
                 how='inner'
             )
-            
+
             # Ensure in_dttm column is datetime
             if not pd.api.types.is_datetime64_any_dtype(adt_df['in_dttm']):
                 adt_df['in_dttm'] = pd.to_datetime(adt_df['in_dttm'])
-            
+
             # Filter to time window
             adt_df = adt_df[
                 (adt_df['in_dttm'] >= adt_df['start_time']) &
                 (adt_df['in_dttm'] <= adt_df['end_time'])
             ].copy()
-            
+
             # Drop the time window columns
             adt_df = adt_df.drop(columns=['start_time', 'end_time'])
-            
-            print(f"  ADT time filtering: {pre_filter_count} → {len(adt_df)} records")
+
+            logger.info(f"  ADT time filtering: {pre_filter_count} → {len(adt_df)} records")
         
         # Remove duplicate columns and _name columns
         adt_cols = [col for col in adt_df.columns if not col.endswith('_name') and col != 'patient_id']
         adt_df = adt_df[adt_cols]
-        
-        print(f"       - Base tables filtered - Hospitalization: {len(hospitalization_df)}, Patient: {len(patient_df)}, ADT: {len(adt_df)}")
 
-        print("\n  4.2: Determining processing mode")
+        logger.info(f"       - Base tables filtered - Hospitalization: {len(hospitalization_df)}, Patient: {len(patient_df)}, ADT: {len(adt_df)}")
+
+        logger.info("  4.2: Determining processing mode")
         # Process in batches to avoid memory issues
         if batch_size > 0 and len(required_ids) > batch_size:
-            print(f"       - Batch mode: {len(required_ids)} hospitalizations in {len(required_ids)//batch_size + 1} batches of {batch_size}")
-            print("  4.B: === BATCH PROCESSING MODE ===")
+            logger.info(f"       - Batch mode: {len(required_ids)} hospitalizations in {len(required_ids)//batch_size + 1} batches of {batch_size}")
+            logger.info("  4.B: === BATCH PROCESSING MODE ===")
             return _process_in_batches(
                 conn, clif_instance, required_ids, patient_df, hospitalization_df, adt_df,
                 tables_to_load, category_filters, PIVOT_TABLES, WIDE_TABLES,
@@ -212,8 +312,8 @@ def create_wide_dataset(
                 output_format, return_dataframe, cohort_df
             )
         else:
-            print(f"       - Single mode: Processing all {len(required_ids)} hospitalizations at once")
-            print("  4.S: === SINGLE PROCESSING MODE ===")
+            logger.info(f"       - Single mode: Processing all {len(required_ids)} hospitalizations at once")
+            logger.info("  4.S: === SINGLE PROCESSING MODE ===")
             # Process all at once for small datasets
             return _process_hospitalizations(
                 conn, clif_instance, required_ids, patient_df, hospitalization_df, adt_df,
@@ -223,17 +323,21 @@ def create_wide_dataset(
 
 
 def convert_wide_to_hourly(
-    wide_df: pd.DataFrame, 
+    wide_df: pd.DataFrame,
     aggregation_config: Dict[str, List[str]],
+    id_name: str = 'hospitalization_id',
+    hourly_window: int = 1,
+    fill_gaps: bool = False,
     memory_limit: str = '4GB',
     temp_directory: Optional[str] = None,
-    batch_size: Optional[int] = None
+    batch_size: Optional[int] = None,
+    timezone: str = 'UTC'
 ) -> pd.DataFrame:
     """
-    Convert a wide dataset to hourly aggregation with user-defined aggregation methods.
-    
-    This function uses DuckDB for high-performance aggregation.
-    
+    Convert a wide dataset to temporal aggregation with user-defined aggregation methods.
+
+    This function uses DuckDB for high-performance aggregation with event-based windowing.
+
     Parameters
     ----------
     wide_df : pd.DataFrame
@@ -250,25 +354,95 @@ def convert_wide_to_hourly(
             'boolean': ['norepinephrine', 'propofol'],
             'one_hot_encode': ['medication_name', 'assessment_category']
         }
+    id_name : str, default='hospitalization_id'
+        Column name to use for grouping aggregation
+        - 'hospitalization_id': Group by individual hospitalizations (default)
+        - 'encounter_block': Group by encounter blocks (after encounter stitching)
+        - Any other ID column present in the wide dataset
+    hourly_window : int, default=1
+        Time window for aggregation in hours (1-72).
+
+        Windows are event-based (relative to each group's first event):
+        - Window 0: [first_event, first_event + hourly_window hours)
+        - Window 1: [first_event + hourly_window, first_event + 2*hourly_window)
+        - Window N: [first_event + N*hourly_window, ...)
+
+        Common values: 1 (hourly), 2 (bi-hourly), 6 (quarter-day), 12 (half-day),
+                       24 (daily), 72 (3-day - maximum)
+    fill_gaps : bool, default=False
+        Whether to create rows for time windows with no data.
+
+        - False (default): Sparse output - only windows with actual data appear
+        - True: Dense output - create ALL windows from 0 to max_window per group,
+                filling gaps with NaN values (no forward-filling)
+
+        Example with events at window 0, 1, 5:
+        - fill_gaps=False: Output has 3 rows (windows 0, 1, 5)
+        - fill_gaps=True: Output has 6 rows (windows 0, 1, 2, 3, 4, 5)
+                          Windows 2, 3, 4 have NaN for all aggregated columns
     memory_limit : str, default='4GB'
         DuckDB memory limit (e.g., '4GB', '8GB')
     temp_directory : str, optional
         Directory for temporary files (default: system temp)
     batch_size : int, optional
         Process in batches if dataset is large (auto-determined if None)
-    
+    timezone : str, default='UTC'
+        Timezone for datetime operations in DuckDB (e.g., 'UTC', 'America/New_York')
+
     Returns
     -------
     pd.DataFrame
-        Hourly aggregated wide dataset with nth_hour column
+        Aggregated dataset with columns:
+
+        **Group & Window Identifiers:**
+        - {id_name}: Group identifier (hospitalization_id or encounter_block)
+        - window_number: Sequential window index (0-indexed, starts at 0 for each group)
+        - window_start_dttm: Window start timestamp (inclusive)
+        - window_end_dttm: Window end timestamp (exclusive)
+
+        **Context Columns:**
+        - patient_id: Patient identifier
+        - day_number: Day number within hospitalization
+
+        **Aggregated Columns:**
+        - All columns specified in aggregation_config with appropriate suffixes
+          (_max, _min, _mean, _median, _first, _last, _boolean, one-hot encoded)
+
+        **Notes:**
+        - Windows are relative to each group's first event, not calendar boundaries
+        - window_end_dttm - window_start_dttm = hourly_window hours (always)
+        - When fill_gaps=True, gap windows contain NaN (not forward-filled)
+        - When fill_gaps=False, only windows with data appear (sparse output)
     """
-    
-    print("Starting optimized hourly aggregation using DuckDB...")
-    print(f"Input dataset shape: {wide_df.shape}")
-    print(f"Memory limit: {memory_limit}")
+
+    # Validate hourly_window parameter
+    if not isinstance(hourly_window, int):
+        raise ValueError(f"hourly_window must be an integer, got: {type(hourly_window).__name__}")
+    if hourly_window < 1 or hourly_window > 72:
+        raise ValueError(f"hourly_window must be between 1 and 72 hours, got: {hourly_window}")
+
+    # Validate fill_gaps parameter
+    if not isinstance(fill_gaps, bool):
+        raise ValueError(f"fill_gaps must be a boolean, got: {type(fill_gaps).__name__}")
+
+    # Strip timezone from datetime columns (no conversion, just remove tz metadata)
+    wide_df = wide_df.copy()
+    for col in wide_df.columns:
+        if pd.api.types.is_datetime64_any_dtype(wide_df[col]):
+            if hasattr(wide_df[col].dtype, 'tz') and wide_df[col].dtype.tz is not None:
+                wide_df[col] = wide_df[col].dt.tz_localize(None)
+
+    # Update log statements
+    window_label = "hourly" if hourly_window == 1 else f"{hourly_window}-hour"
+    gap_handling = "with gap filling" if fill_gaps else "sparse (no gap filling)"
+    logger.info(f"Starting optimized {window_label} aggregation using DuckDB {gap_handling}")
+    logger.info(f"Input dataset shape: {wide_df.shape}")
+    logger.debug(f"Memory limit: {memory_limit}")
+    logger.debug(f"Aggregation window: {hourly_window} hour(s)")
+    logger.debug(f"Gap filling: {'enabled' if fill_gaps else 'disabled'}")
     
     # Validate input
-    required_columns = ['event_time', 'hospitalization_id', 'day_number']
+    required_columns = ['event_time', id_name, 'day_number']
     for col in required_columns:
         if col not in wide_df.columns:
             raise ValueError(f"wide_df must contain '{col}' column")
@@ -276,13 +450,13 @@ def convert_wide_to_hourly(
     # Auto-determine batch size for very large datasets
     if batch_size is None:
         n_rows = len(wide_df)
-        n_hospitalizations = wide_df['hospitalization_id'].nunique()
+        n_ids = wide_df[id_name].nunique()
         
         # Use batching if dataset is very large
-        if n_rows > 1_000_000 or n_hospitalizations > 10_000:
-            batch_size = min(5000, n_hospitalizations // 4)
-            print(f"Large dataset detected ({n_rows:,} rows, {n_hospitalizations:,} hospitalizations)")
-            print(f"Will process in batches of {batch_size} hospitalizations")
+        if n_rows > 1_000_000 or n_ids > 10_000:
+            batch_size = min(5000, n_ids // 4)
+            logger.info(f"Large dataset detected ({n_rows:,} rows, {n_ids:,} {id_name}s)")
+            logger.info(f"Will process in batches of {batch_size} {id_name}s")
         else:
             batch_size = 0  # Process all at once
     
@@ -300,32 +474,31 @@ def convert_wide_to_hourly(
     try:
         # Create DuckDB connection with error handling
         with duckdb.connect(':memory:', config=config) as conn:
+            # Use timezone from parameter (passed from orchestrator)
+            conn.execute(f"SET timezone = '{timezone}'")
             # Set additional optimization settings
             conn.execute("SET preserve_insertion_order = false")
-            
+
             if batch_size > 0:
-                return _process_hourly_in_batches(conn, wide_df, aggregation_config, batch_size)
+                return _process_hourly_in_batches(conn, wide_df, aggregation_config, id_name, batch_size, hourly_window, fill_gaps)
             else:
-                return _process_hourly_single_batch(conn, wide_df, aggregation_config)
-                
+                return _process_hourly_single_batch(conn, wide_df, aggregation_config, id_name, hourly_window, fill_gaps)
+
     except Exception as e:
-        print(f"DuckDB processing failed: {str(e)}")
+        logger.error(f"DuckDB processing failed: {str(e)}")
         raise
 
 
 def _find_alternative_timestamp(table_name: str, columns: List[str]) -> Optional[str]:
-    """Find alternative timestamp column if the default is not found."""
-    
-    alternatives = {
-        'labs': ['lab_collect_dttm', 'recorded_dttm', 'lab_order_dttm'],
-        'vitals': ['recorded_dttm_min', 'recorded_dttm'],
-    }
-    
-    if table_name in alternatives:
-        for alt_col in alternatives[table_name]:
+    """Find alternative timestamp column if the default is not found (from config)."""
+    table_config = _get_table_config(table_name)
+
+    if table_config:
+        alternatives = table_config.get('alternative_timestamps', [])
+        for alt_col in alternatives:
             if alt_col in columns:
                 return alt_col
-    
+
     return None
 
 
@@ -336,163 +509,256 @@ def _save_dataset(
     output_format: str
 ):
     """Save the dataset to file."""
-    
+
     if output_filename is None:
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         output_filename = f'wide_dataset_{timestamp}'
-    
+
     output_path = os.path.join(data_dir, f'{output_filename}.{output_format}')
-    
+
     if output_format == 'csv':
         df.to_csv(output_path, index=False)
     elif output_format == 'parquet':
         df.to_parquet(output_path, index=False)
-    
-    print(f"Wide dataset saved to: {output_path}")
+
+    logger.info(f"Wide dataset saved to: {output_path}")
 
 
 def _get_timestamp_column(table_name: str) -> Optional[str]:
-    """Get the timestamp column name for each table type."""
-    timestamp_mapping = {
-        'vitals': 'recorded_dttm',
-        'labs': 'lab_result_dttm',
-        'medication_admin_continuous': 'admin_dttm',
-        'medication_admin_intermittent': 'admin_dttm',
-        'patient_assessments': 'recorded_dttm',
-        'respiratory_support': 'recorded_dttm'
-    }
-    return timestamp_mapping.get(table_name)
+    """Get the timestamp column name for each table type from config."""
+    table_config = _get_table_config(table_name)
+    if table_config:
+        return table_config.get('timestamp_column')
+    return None
 
 
 def _process_hourly_single_batch(
     conn: duckdb.DuckDBPyConnection,
     wide_df: pd.DataFrame,
-    aggregation_config: Dict[str, List[str]]
+    aggregation_config: Dict[str, List[str]],
+    id_name: str = 'hospitalization_id',
+    hourly_window: int = 1,
+    fill_gaps: bool = False
 ) -> pd.DataFrame:
     """Process entire dataset in a single batch with progress tracking by aggregation type."""
     
     try:
         # Register the DataFrame
         conn.register('wide_data', wide_df)
-        
-        # Create base table with hourly buckets
-        print("Creating hourly buckets...")
-        conn.execute("""
-            CREATE OR REPLACE TABLE hourly_base AS
-            SELECT 
-                *,
-                date_trunc('hour', event_time) AS event_time_hour,
-                EXTRACT(hour FROM event_time) AS hour_bucket
-            FROM wide_data
-        """)
-        
-        # Calculate nth_hour
-        print("Calculating nth_hour...")
-        conn.execute("""
-            CREATE OR REPLACE TABLE hourly_data AS
+
+        # Create window assignments with event-based windowing
+        window_label = "hourly" if hourly_window == 1 else f"{hourly_window}-hour"
+        logger.info(f"Creating event-based {window_label} windows")
+        logger.debug("Calculating window boundaries")
+        conn.execute(f"""
+            CREATE OR REPLACE TABLE windowed_data AS
             WITH first_events AS (
-                SELECT 
-                    hospitalization_id,
-                    MIN(event_time_hour) AS first_event_hour
-                FROM hourly_base
-                GROUP BY hospitalization_id
+                SELECT
+                    {id_name},
+                    MIN(event_time) AS first_event_time
+                FROM wide_data
+                GROUP BY {id_name}
             )
-            SELECT 
-                hb.*,
-                CAST((EPOCH(hb.event_time_hour) - EPOCH(fe.first_event_hour)) / 3600 AS INTEGER) AS nth_hour
-            FROM hourly_base hb
-            JOIN first_events fe ON hb.hospitalization_id = fe.hospitalization_id
+            SELECT
+                wd.*,
+                fe.first_event_time,
+                CAST(FLOOR((EPOCH(wd.event_time) - EPOCH(fe.first_event_time)) / ({hourly_window} * 3600)) AS INTEGER) AS window_number
+            FROM wide_data wd
+            JOIN first_events fe ON wd.{id_name} = fe.{id_name}
         """)
         
         # Build separate queries for each aggregation type
-        agg_queries = _build_aggregation_query_duckdb(conn, aggregation_config, wide_df.columns)
-        
+        agg_queries = _build_aggregation_query_duckdb(conn, aggregation_config, wide_df.columns, id_name, hourly_window)
+
         # Execute base query first
-        print("\nProcessing aggregations by type:")
-        print("- Extracting base columns...")
+        logger.info("Processing aggregations by type:")
+        logger.debug("- Extracting base columns")
         base_df = conn.execute(agg_queries['base']).df()
-        
-        # Process each aggregation type separately
-        aggregation_results = [base_df]
-        
+
+        # Process each aggregation type separately and merge properly
+        result_df = base_df
+
         # Define the order of operations for better user feedback
         agg_order = ['max', 'min', 'mean', 'median', 'first', 'last', 'boolean', 'one_hot_encode']
-        
+
         for agg_type in agg_order:
             if agg_type in agg_queries and agg_type != 'base':
-                print(f"- Processing {agg_type} aggregation...")
+                logger.info(f"- Processing {agg_type} aggregation")
                 try:
                     agg_result = conn.execute(agg_queries[agg_type]).df()
-                    # Drop the group by columns from aggregation results to avoid duplicates
-                    cols_to_drop = ['hospitalization_id', 'event_time_hour', 'nth_hour', 'hour_bucket']
-                    agg_result = agg_result.drop(columns=cols_to_drop)
-                    aggregation_results.append(agg_result)
-                    print(f"  ✓ {agg_type} complete ({agg_result.shape[1]} columns)")
+                    # Merge on the keys to ensure proper row alignment
+                    result_df = result_df.merge(
+                        agg_result,
+                        on=[id_name, 'window_number'],
+                        how='left'
+                    )
+                    logger.info(f"  ✓ {agg_type} complete ({agg_result.shape[1] - 2} columns)")
                 except Exception as e:
-                    print(f"  ✗ {agg_type} failed: {str(e)}")
-        
+                    logger.error(f"  ✗ {agg_type} failed: {str(e)}")
+
         # Merge all results
-        print("\nMerging aggregation results...")
-        result_df = pd.concat(aggregation_results, axis=1)
-        
-        # Sort by hospitalization_id and nth_hour
-        result_df = result_df.sort_values(['hospitalization_id', 'nth_hour']).reset_index(drop=True)
-        
-        print(f"\nHourly aggregation complete: {len(result_df)} hourly records")
-        print(f"Columns in hourly dataset: {len(result_df.columns)}")
-        
+        logger.debug("Merging aggregation results")
+
+        # Fill gaps if requested
+        if fill_gaps:
+            logger.info("Filling gaps in window sequence")
+            result_df = _fill_window_gaps(conn, result_df, id_name, hourly_window)
+
+        # Sort by id_name and window_number
+        result_df = result_df.sort_values([id_name, 'window_number']).reset_index(drop=True)
+
+        # Strip timezone from datetime columns (DuckDB to_timestamp adds it back)
+        for col in result_df.columns:
+            if pd.api.types.is_datetime64_any_dtype(result_df[col]):
+                if hasattr(result_df[col].dtype, 'tz') and result_df[col].dtype.tz is not None:
+                    result_df[col] = result_df[col].dt.tz_localize(None)
+
+        window_label = "hourly" if hourly_window == 1 else f"{hourly_window}-hour"
+        logger.info(f"{window_label.capitalize()} aggregation complete: {len(result_df)} records")
+        logger.info(f"Columns in dataset: {len(result_df.columns)}")
+
         return result_df
-        
+
     except Exception as e:
-        print(f"Single batch processing failed: {str(e)}")
+        logger.error(f"Single batch processing failed: {str(e)}")
         raise
+
+
+def _fill_window_gaps(
+    conn: duckdb.DuckDBPyConnection,
+    aggregated_df: pd.DataFrame,
+    id_name: str,
+    hourly_window: int
+) -> pd.DataFrame:
+    """
+    Fill gaps in window sequence by creating rows for missing windows with NaN values.
+
+    Parameters
+    ----------
+    conn : duckdb.DuckDBPyConnection
+        Active DuckDB connection
+    aggregated_df : pd.DataFrame
+        Aggregated data with window_number, window_start_dttm, window_end_dttm
+    id_name : str
+        Grouping column name
+    hourly_window : int
+        Window size in hours
+
+    Returns
+    -------
+    pd.DataFrame
+        Complete window sequence with gaps filled as NaN
+    """
+    logger.debug(f"  - Generating complete window sequences per {id_name}")
+
+    # Register aggregated data
+    conn.register('aggregated_data', aggregated_df)
+
+    # Create complete window sequence
+    complete_df = conn.execute(f"""
+        WITH window_ranges AS (
+            SELECT
+                {id_name},
+                MIN(window_number) AS min_window,
+                MAX(window_number) AS max_window
+            FROM aggregated_data
+            GROUP BY {id_name}
+        ),
+        first_event_times AS (
+            SELECT
+                {id_name},
+                window_start_dttm
+            FROM aggregated_data
+            WHERE window_number = 0
+        ),
+        all_windows AS (
+            SELECT
+                wr.{id_name},
+                unnest(generate_series(wr.min_window, wr.max_window, 1)) AS window_number
+            FROM window_ranges wr
+        ),
+        window_timestamps AS (
+            SELECT
+                aw.{id_name},
+                aw.window_number,
+                fe.window_start_dttm + (aw.window_number * {hourly_window}) * INTERVAL '1' HOUR AS window_start_dttm,
+                fe.window_start_dttm + ((aw.window_number + 1) * {hourly_window}) * INTERVAL '1' HOUR AS window_end_dttm
+            FROM all_windows aw
+            LEFT JOIN first_event_times fe ON aw.{id_name} = fe.{id_name}
+        )
+        SELECT
+            wt.{id_name},
+            wt.window_number,
+            wt.window_start_dttm,
+            wt.window_end_dttm,
+            ad.* EXCLUDE ({id_name}, window_number, window_start_dttm, window_end_dttm)
+        FROM window_timestamps wt
+        LEFT JOIN aggregated_data ad
+            ON wt.{id_name} = ad.{id_name}
+            AND wt.window_number = ad.window_number
+        ORDER BY wt.{id_name}, wt.window_number
+    """).df()
+
+    # Cleanup
+    conn.unregister('aggregated_data')
+
+    # Report stats
+    original_rows = len(aggregated_df)
+    filled_rows = len(complete_df)
+    gap_rows = filled_rows - original_rows
+
+    logger.info(f"  - Original: {original_rows} windows, Filled: {filled_rows} windows (+{gap_rows} gaps filled with NaN)")
+
+    return complete_df
 
 
 def _process_hourly_in_batches(
     conn: duckdb.DuckDBPyConnection,
     wide_df: pd.DataFrame,
     aggregation_config: Dict[str, List[str]],
-    batch_size: int
+    id_name: str,
+    batch_size: int,
+    hourly_window: int = 1,
+    fill_gaps: bool = False
 ) -> pd.DataFrame:
     """Process dataset in batches to manage memory usage with progress tracking."""
-    
-    print(f"Processing in batches of {batch_size} hospitalizations...")
-    
-    # Get unique hospitalization IDs
-    unique_hosp_ids = wide_df['hospitalization_id'].unique()
-    n_batches = (len(unique_hosp_ids) + batch_size - 1) // batch_size
+
+    logger.info(f"Processing in batches of {batch_size} {id_name}s")
+
+    # Get unique IDs
+    unique_ids = wide_df[id_name].unique()
+    n_batches = (len(unique_ids) + batch_size - 1) // batch_size
     
     batch_results = []
     
     # Use tqdm for batch-level progress
-    batch_iterator = tqdm(range(0, len(unique_hosp_ids), batch_size), 
-                         desc="Processing batches", 
+    batch_iterator = tqdm(range(0, len(unique_ids), batch_size),
+                         desc="Processing batches",
                          total=n_batches,
                          unit="batch")
-    
+
     for i in batch_iterator:
-        batch_ids = unique_hosp_ids[i:i + batch_size]
+        batch_ids = unique_ids[i:i + batch_size]
         batch_num = (i // batch_size) + 1
         
         batch_iterator.set_description(f"Processing batch {batch_num}/{n_batches}")
         
         try:
             # Filter to current batch
-            batch_df = wide_df[wide_df['hospitalization_id'].isin(batch_ids)].copy()
-            
-            print(f"\n--- Batch {batch_num}/{n_batches} ({len(batch_ids)} hospitalizations) ---")
-            
+            batch_df = wide_df[wide_df[id_name].isin(batch_ids)].copy()
+
+            logger.debug(f"--- Batch {batch_num}/{n_batches} ({len(batch_ids)} {id_name}s) ---")
+
             # Process this batch
-            batch_result = _process_hourly_single_batch(conn, batch_df, aggregation_config.copy())
-            
+            batch_result = _process_hourly_single_batch(conn, batch_df, aggregation_config.copy(), id_name, hourly_window, fill_gaps)
+
             if len(batch_result) > 0:
                 batch_results.append(batch_result)
-                print(f"Batch {batch_num} completed: {len(batch_result)} records")
+                logger.info(f"Batch {batch_num} completed: {len(batch_result)} records")
             
             # Clean up batch-specific tables
             try:
-                conn.execute("DROP TABLE IF EXISTS hourly_base")
-                conn.execute("DROP TABLE IF EXISTS hourly_data")
+                conn.execute("DROP TABLE IF EXISTS windowed_data")
                 conn.unregister('wide_data')
             except:
                 pass
@@ -500,17 +766,19 @@ def _process_hourly_in_batches(
             # Explicit garbage collection between batches
             import gc
             gc.collect()
-                
+
+
         except Exception as e:
-            print(f"Error processing batch {batch_num}: {str(e)}")
+            logger.error(f"Error processing batch {batch_num}: {str(e)}")
             continue
-    
+
     if batch_results:
-        print(f"\nCombining {len(batch_results)} batch results...")
+        logger.info(f"Combining {len(batch_results)} batch results")
         final_df = pd.concat(batch_results, ignore_index=True)
-        final_df = final_df.sort_values(['hospitalization_id', 'nth_hour']).reset_index(drop=True)
-        
-        print(f"Final hourly dataset: {len(final_df)} records from {len(batch_results)} batches")
+        final_df = final_df.sort_values([id_name, 'window_number']).reset_index(drop=True)
+
+        window_label = "hourly" if hourly_window == 1 else f"{hourly_window}-hour"
+        logger.info(f"Final {window_label} dataset: {len(final_df)} records from {len(batch_results)} batches")
         return final_df
     else:
         raise ValueError("No batches processed successfully")
@@ -519,27 +787,29 @@ def _process_hourly_in_batches(
 def _build_aggregation_query_duckdb(
     conn: duckdb.DuckDBPyConnection,
     aggregation_config: Dict[str, List[str]],
-    all_columns: List[str]
+    all_columns: List[str],
+    id_name: str = 'hospitalization_id',
+    hourly_window: int = 1
 ) -> Dict[str, str]:
     """Build separate DuckDB aggregation queries by type for better performance and progress tracking."""
     
     # Group by columns
-    group_cols = ['hospitalization_id', 'event_time_hour', 'nth_hour', 'hour_bucket']
-    
+    group_cols = [id_name, 'window_number', 'window_start_dttm', 'window_end_dttm']
+
     # Get columns not in aggregation config
     all_agg_columns = []
     for columns_list in aggregation_config.values():
         all_agg_columns.extend(columns_list)
-    
-    non_agg_columns = [col for col in all_columns 
-                      if col not in all_agg_columns 
+
+    non_agg_columns = [col for col in all_columns
+                      if col not in all_agg_columns
                       and col not in group_cols
-                      and col not in ['patient_id', 'day_number', 'first_event_hour', 'event_time']]
+                      and col not in ['patient_id', 'day_number', 'first_event_time', 'event_time', 'window_number']]
     
     if non_agg_columns:
-        print("Columns not in aggregation_config, defaulting to 'first' with '_c' postfix:")
-        for col in non_agg_columns:
-            print(f"  - {col}")
+        logger.info(f"Columns not in aggregation_config, defaulting to 'first' with '_c' postfix: {', '.join(non_agg_columns[:5])}")
+        if len(non_agg_columns) > 5:
+            logger.debug(f"  ... and {len(non_agg_columns) - 5} more")
         if 'first' not in aggregation_config:
             aggregation_config['first'] = []
         aggregation_config['first'].extend(non_agg_columns)
@@ -547,17 +817,28 @@ def _build_aggregation_query_duckdb(
     # Build separate queries for each aggregation type
     queries = {}
     
-    # Base columns query
+    # Base columns query with window calculations
     base_query = f"""
-    SELECT 
-        hospitalization_id,
-        event_time_hour, 
-        nth_hour,
-        hour_bucket,
-        FIRST(patient_id) AS patient_id,
-        FIRST(day_number) AS day_number
-    FROM hourly_data
-    GROUP BY hospitalization_id, event_time_hour, nth_hour, hour_bucket
+    WITH window_aggregates AS (
+        SELECT
+            {id_name},
+            window_number,
+            MIN(first_event_time) AS first_event_time
+        FROM windowed_data
+        GROUP BY {id_name}, window_number
+    )
+    SELECT
+        wa.{id_name},
+        wa.window_number,
+        wa.first_event_time + (wa.window_number * {hourly_window}) * INTERVAL '1' HOUR AS window_start_dttm,
+        wa.first_event_time + ((wa.window_number + 1) * {hourly_window}) * INTERVAL '1' HOUR AS window_end_dttm,
+        FIRST(wd.patient_id ORDER BY wd.event_time) AS patient_id,
+        FIRST(wd.day_number ORDER BY wd.event_time) AS day_number
+    FROM windowed_data wd
+    JOIN window_aggregates wa
+        ON wd.{id_name} = wa.{id_name}
+        AND wd.window_number = wa.window_number
+    GROUP BY wa.{id_name}, wa.window_number, wa.first_event_time
     """
     queries['base'] = base_query
     
@@ -569,9 +850,9 @@ def _build_aggregation_query_duckdb(
         valid_columns = [col for col in columns if col in all_columns]
         if not valid_columns:
             continue
-            
-        select_parts = ['hospitalization_id', 'event_time_hour', 'nth_hour', 'hour_bucket']
-        
+
+        select_parts = [id_name, 'window_number']
+
         for col in valid_columns:
             if agg_method == 'max':
                 select_parts.append(f"MAX({col}) AS {col}_max")
@@ -583,26 +864,26 @@ def _build_aggregation_query_duckdb(
                 select_parts.append(f"MEDIAN({col}) AS {col}_median")
             elif agg_method == 'first':
                 if col in non_agg_columns:
-                    select_parts.append(f"FIRST({col}) AS {col}_c")
+                    select_parts.append(f"FIRST({col} ORDER BY event_time) AS {col}_c")
                 else:
-                    select_parts.append(f"FIRST({col}) AS {col}_first")
+                    select_parts.append(f"FIRST({col} ORDER BY event_time) AS {col}_first")
             elif agg_method == 'last':
-                select_parts.append(f"LAST({col}) AS {col}_last")
+                select_parts.append(f"LAST({col} ORDER BY event_time) AS {col}_last")
             elif agg_method == 'boolean':
                 select_parts.append(f"CASE WHEN COUNT({col}) > 0 THEN 1 ELSE 0 END AS {col}_boolean")
-        
+
         query = f"""
-        SELECT 
+        SELECT
             {', '.join(select_parts)}
-        FROM hourly_data
-        GROUP BY hospitalization_id, event_time_hour, nth_hour, hour_bucket
+        FROM windowed_data
+        GROUP BY {id_name}, window_number
         """
         queries[agg_method] = query
     
     # Handle one-hot encoding separately
     if 'one_hot_encode' in aggregation_config:
         one_hot_query = _build_one_hot_encoding_query_duckdb(
-            conn, aggregation_config['one_hot_encode'], all_columns
+            conn, aggregation_config['one_hot_encode'], all_columns, id_name
         )
         if one_hot_query:
             queries['one_hot_encode'] = one_hot_query
@@ -613,21 +894,22 @@ def _build_aggregation_query_duckdb(
 def _build_one_hot_encoding_query_duckdb(
     conn: duckdb.DuckDBPyConnection,
     one_hot_columns: List[str],
-    all_columns: List[str]
+    all_columns: List[str],
+    id_name: str = 'hospitalization_id'
 ) -> Optional[str]:
     """Build a separate query for one-hot encoding."""
     
     valid_columns = [col for col in one_hot_columns if col in all_columns]
     if not valid_columns:
         return None
-    
-    select_parts = ['hospitalization_id', 'event_time_hour', 'nth_hour', 'hour_bucket']
-    
+
+    select_parts = [id_name, 'window_number']
+
     for col in valid_columns:
         # Get unique values for this column
         unique_vals_query = f"""
-        SELECT DISTINCT {col} 
-        FROM hourly_data 
+        SELECT DISTINCT {col}
+        FROM windowed_data
         WHERE {col} IS NOT NULL
         ORDER BY {col}
         LIMIT 100  -- Limit to prevent too many columns
@@ -637,7 +919,7 @@ def _build_one_hot_encoding_query_duckdb(
             unique_vals_result = conn.execute(unique_vals_query).fetchall()
             
             if len(unique_vals_result) > 50:
-                print(f"Warning: {col} has {len(unique_vals_result)} unique values. One-hot encoding may create many columns.")
+                logger.warning(f"{col} has {len(unique_vals_result)} unique values. One-hot encoding may create many columns")
             
             # Create conditional aggregation for each unique value
             for (val,) in unique_vals_result:
@@ -651,19 +933,21 @@ def _build_one_hot_encoding_query_duckdb(
                     select_parts.append(f"MAX(CASE WHEN {col} = '{val_escaped}' THEN 1 ELSE 0 END) AS {col_name}")
                 else:
                     select_parts.append(f"MAX(CASE WHEN {col} = {val} THEN 1 ELSE 0 END) AS {col_name}")
-                    
+
+
         except Exception as e:
-            print(f"Warning: Could not create one-hot encoding for {col}: {str(e)}")
-    
-    if len(select_parts) > 4:  # More than just the group by columns
+            logger.warning(f"Could not create one-hot encoding for {col}: {str(e)}")
+
+
+    if len(select_parts) > 2:  # More than just the group by columns
         query = f"""
-        SELECT 
+        SELECT
             {', '.join(select_parts)}
-        FROM hourly_data
-        GROUP BY hospitalization_id, event_time_hour, nth_hour, hour_bucket
+        FROM windowed_data
+        GROUP BY {id_name}, window_number
         """
         return query
-    
+
     return None
 
 
@@ -683,11 +967,11 @@ def _process_hospitalizations(
 ) -> Optional[pd.DataFrame]:
     """Process hospitalizations with pivot-first approach."""
     
-    print("    4.S.1: Loading and filtering base tables")
+    logger.debug("    4.S.1: Loading and filtering base tables")
 
     # Create base cohort
     base_cohort = pd.merge(hospitalization_df, patient_df, on='patient_id', how='inner')
-    print(f"           - Base cohort created with {len(base_cohort)} records")
+    logger.info(f"           - Base cohort created with {len(base_cohort)} records")
     
     # Register base tables as proper tables, not views
     conn.register('temp_base', base_cohort)
@@ -711,27 +995,28 @@ def _process_hospitalizations(
             WHERE in_dttm IS NOT NULL
         """)
     
-    print("    4.S.3: Processing tables")
+    logger.info("    4.S.3: Processing tables")
 
     # Process tables to load
     for table_name in tables_to_load:
 
-        print(f"           - Processing {table_name}...")
-        
+        logger.info(f"           - Processing {table_name}")
+
         # Get table data - fix: use 'labs' instead of 'lab'
         table_attr = table_name  # Use table_name directly
         table_obj = getattr(clif_instance, table_attr, None)
-        
+
         if table_obj is None:
-            print(f"Warning: {table_name} not loaded in CLIF instance, skipping...")
+            logger.warning(f"{table_name} not loaded in CLIF instance, skipping")
             continue
             
         # Filter by hospitalization IDs immediately
-        # Check if this is medication table with converted data
-        if table_name in ['medication_admin_continuous', 'medication_admin_intermittent']:
+        # Check if this is medication table with converted data (from config)
+        table_config = _get_table_config(table_name)
+        if table_config and table_config.get('supports_unit_conversion', False):
             # Check if converted data exists
             if hasattr(table_obj, 'df_converted') and table_obj.df_converted is not None:
-                print(f"           === SPECIAL: USING CONVERTED MEDICATION DATA ===")
+                logger.info(f"           === SPECIAL: USING CONVERTED MEDICATION DATA ===")
                 # Use all converted data (both successful and failed conversions)
                 all_data = table_obj.df_converted[table_obj.df_converted['hospitalization_id'].isin(required_ids)]
                 table_df = all_data.copy()
@@ -742,19 +1027,19 @@ def _process_hospitalizations(
 
                 if failed_count > 0:
                     percentage = (failed_count / len(all_data)) * 100
-                    print(f"           - Including all {len(all_data):,} rows: {success_count:,} successful conversions, {failed_count:,} ({percentage:.1f}%) fallback to original units")
+                    logger.info(f"           - Including all {len(all_data):,} rows: {success_count:,} successful conversions, {failed_count:,} ({percentage:.1f}%) fallback to original units")
                 else:
-                    print(f"           - All {len(table_df):,} conversions successful")
+                    logger.info(f"           - All {len(table_df):,} conversions successful")
             else:
                 # Fallback to original behavior
-                print(f"           - No converted data found, using original medication data")
+                logger.info(f"           - No converted data found, using original medication data")
                 table_df = table_obj.df[table_obj.df['hospitalization_id'].isin(required_ids)].copy()
         else:
             # Original behavior for other tables
             table_df = table_obj.df[table_obj.df['hospitalization_id'].isin(required_ids)].copy()
-        
+
         if len(table_df) == 0:
-            print(f"No data found in {table_name} for selected hospitalizations")
+            logger.warning(f"No data found in {table_name} for selected hospitalizations")
             continue
         
         # For wide tables (non-pivot), filter columns based on category_filters
@@ -772,31 +1057,31 @@ def _process_hospitalizations(
             # Filter to only available columns
             available_cols = [col for col in required_cols if col in table_df.columns]
             missing_cols = [col for col in required_cols if col not in table_df.columns]
-            
+
             if missing_cols:
-                print(f"Warning: Columns not found in {table_name}: {missing_cols}")
-            
+                logger.warning(f"Columns not found in {table_name}: {missing_cols}")
+
             if available_cols:
                 table_df = table_df[available_cols].copy()
-                print(f"Filtered {table_name} to {len(available_cols)} columns: {available_cols}")
-            
-        print(f"Loaded {len(table_df)} records from {table_name}")
-        
+                logger.debug(f"Filtered {table_name} to {len(available_cols)} columns: {available_cols}")
+
+        logger.info(f"Loaded {len(table_df)} records from {table_name}")
+
         # Get timestamp column
         timestamp_col = _get_timestamp_column(table_name)
         if timestamp_col and timestamp_col not in table_df.columns:
             timestamp_col = _find_alternative_timestamp(table_name, table_df.columns)
-        
+
         if not timestamp_col or timestamp_col not in table_df.columns:
-            print(f"Warning: No timestamp column found for {table_name}, skipping...")
+            logger.warning(f"No timestamp column found for {table_name}, skipping")
             continue
         
         # Apply time filtering if cohort_df is provided
         if cohort_df is not None:
 
-            print("           === SPECIAL: TIME FILTERING ===")
+            logger.info("           === SPECIAL: TIME FILTERING ===")
             pre_filter_count = len(table_df)
-            print(f"           - Applying cohort time windows to {table_name}")
+            logger.debug(f"           - Applying cohort time windows to {table_name}")
             # Merge with cohort_df to get time windows
             table_df = pd.merge(
                 table_df,
@@ -818,7 +1103,7 @@ def _process_hospitalizations(
             # Drop the time window columns
             table_df = table_df.drop(columns=['start_time', 'end_time'])
 
-            print(f"           - {table_name}: {pre_filter_count} → {len(table_df)} records after filtering")
+            logger.info(f"           - {table_name}: {pre_filter_count} → {len(table_df)} records after filtering")
 
         # Register raw table as a proper table, not a view
         raw_table_name = f"{table_name}_raw"
@@ -833,9 +1118,9 @@ def _process_hospitalizations(
         # Process based on table type
         if table_name in pivot_tables:
 
-            print(f"           === PIVOTING {table_name.upper()} ===")
+            logger.info(f"           === PIVOTING {table_name.upper()} ===")
             if table_name in category_filters and category_filters[table_name]:
-                print(f"           - Categories to pivot: {category_filters[table_name]}")
+                logger.debug(f"           - Categories to pivot: {category_filters[table_name]}")
             # Pivot the table first
             pivoted_name = _pivot_table_duckdb(conn, table_name, table_df, timestamp_col, category_filters)
             if pivoted_name:
@@ -848,9 +1133,9 @@ def _process_hospitalizations(
                 """)
         else:
 
-            print(f"           === WIDE TABLE {table_name.upper()} ===")
+            logger.info(f"           === WIDE TABLE {table_name.upper()} ===")
             if table_name in category_filters and category_filters[table_name]:
-                print(f"           - Keeping columns: {category_filters[table_name]}")
+                logger.debug(f"           - Keeping columns: {category_filters[table_name]}")
             # Wide table - just add event times
             event_time_queries.append(f"""
                 SELECT DISTINCT hospitalization_id, {timestamp_col} AS event_time
@@ -860,10 +1145,10 @@ def _process_hospitalizations(
     
     # Now create the union and join
     if event_time_queries:
-        print("    4.S.4: Creating wide dataset")
-        print("           - Building event time union from {} tables".format(len(event_time_queries)))
-        print("           - Creating combo_id keys")
-        print("           - Executing main join query")
+        logger.info("    4.S.4: Creating wide dataset")
+        logger.debug("           - Building event time union from {} tables".format(len(event_time_queries)))
+        logger.debug("           - Creating combo_id keys")
+        logger.debug("           - Executing main join query")
         final_df = _create_wide_dataset(
             conn, base_cohort, event_time_queries,
             pivoted_table_names, raw_table_names,
@@ -872,7 +1157,7 @@ def _process_hospitalizations(
         )
         return final_df
     else:
-        print("           - No event times found, returning base cohort only")
+        logger.warning("           - No event times found, returning base cohort only")
         return base_cohort
 
 
@@ -884,47 +1169,40 @@ def _pivot_table_duckdb(
     category_filters: Dict[str, List[str]]
 ) -> Optional[str]:
     """Pivot a table and return the pivoted table name."""
-    
-    # Get column mappings
-    category_col_mapping = {
-        'vitals': 'vital_category',
-        'labs': 'lab_category',
-        'medication_admin_continuous': 'med_category',
-        'medication_admin_intermittent': 'med_category',
-        'patient_assessments': 'assessment_category'
-    }
 
-    value_col_mapping = {
-        'vitals': 'vital_value',
-        'labs': 'lab_value_numeric',
-        'medication_admin_continuous': 'med_dose',
-        'medication_admin_intermittent': 'med_dose',
-        'patient_assessments': 'assessment_value'
-    }
-    
-    category_col = category_col_mapping.get(table_name)
-    value_col = value_col_mapping.get(table_name)
+    # Get column mappings from config
+    table_config = _get_table_config(table_name)
+
+    if not table_config:
+        logger.warning(f"No configuration found for {table_name}")
+        return None
+
+    category_col = table_config.get('category_column')
+    value_col = table_config.get('value_column')
 
     # Check if this is medication table with converted data
     has_converted_meds = False
     unit_col = None
-    if table_name in ['medication_admin_continuous', 'medication_admin_intermittent']:
+    if table_config.get('supports_unit_conversion', False):
         # Check if converted columns exist in the dataframe
-        if 'med_dose_converted' in table_df.columns and 'med_dose_unit_converted' in table_df.columns:
+        converted_value_col = table_config.get('converted_value_column')
+        converted_unit_col = table_config.get('converted_unit_column')
+
+        if (converted_value_col and converted_unit_col and
+                converted_value_col in table_df.columns and converted_unit_col in table_df.columns):
             has_converted_meds = True
-            value_col = 'med_dose_converted'
-            unit_col = 'med_dose_unit_converted'
-            print(f"           - Using converted medication columns: {value_col}, {unit_col}")
+            value_col = converted_value_col
+            unit_col = converted_unit_col
+            logger.debug(f"           - Using converted medication columns: {value_col}, {unit_col}")
         else:
-            value_col = 'med_dose'
-            print(f"           - Using original medication column: {value_col}")
+            logger.debug(f"           - Using original medication column: {value_col}")
 
     if not category_col or not value_col:
-        print(f"Warning: No pivot configuration for {table_name}")
+        logger.warning(f"No pivot configuration for {table_name}")
         return None
 
     if category_col not in table_df.columns or value_col not in table_df.columns:
-        print(f"Warning: Required columns {category_col} or {value_col} not found in {table_name}")
+        logger.warning(f"Required columns {category_col} or {value_col} not found in {table_name}")
         return None
     
     # Build filter clause if categories specified
@@ -932,15 +1210,15 @@ def _pivot_table_duckdb(
     if table_name in category_filters and category_filters[table_name]:
         categories_list = "','".join(category_filters[table_name])
         filter_clause = f"AND {category_col} IN ('{categories_list}')"
-        print(f"Filtering {table_name} categories to: {category_filters[table_name]}")
-    
+        logger.debug(f"Filtering {table_name} categories to: {category_filters[table_name]}")
+
     # Create pivot query
     pivoted_table_name = f"{table_name}_pivoted"
 
     if has_converted_meds:
         # Special pivot for medications with units
-        print(f"           - Creating unit-aware pivot with columns: category_unit format")
-        print(f"           - Including both successful conversions and original units for failed conversions")
+        logger.info(f"           - Creating unit-aware pivot with columns: category_unit format")
+        logger.debug(f"           - Including both successful conversions and original units for failed conversions")
         pivot_query = f"""
         CREATE OR REPLACE TABLE {pivoted_table_name} AS
         WITH pivot_data AS (
@@ -984,13 +1262,13 @@ def _pivot_table_duckdb(
         cols = len(conn.execute(f"SELECT * FROM {pivoted_table_name} LIMIT 0").df().columns) - 1
 
         if has_converted_meds:
-            print(f"Pivoted {table_name}: {count} combo_ids with {cols} medication_unit columns")
+            logger.info(f"Pivoted {table_name}: {count} combo_ids with {cols} medication_unit columns")
         else:
-            print(f"Pivoted {table_name}: {count} combo_ids with {cols} category columns")
+            logger.info(f"Pivoted {table_name}: {count} combo_ids with {cols} category columns")
         return pivoted_table_name
-        
+
     except Exception as e:
-        print(f"Error pivoting {table_name}: {str(e)}")
+        logger.error(f"Error pivoting {table_name}: {str(e)}")
         return None
 
 
@@ -1098,13 +1376,13 @@ def _create_wide_dataset(
                         """
     
     # Execute query
-    print("Executing join query...")
+    logger.debug("Executing join query")
     result_df = conn.execute(query).df()
-    
+
     # Apply final time filtering if cohort_df is provided
     if cohort_df is not None:
         pre_filter_count = len(result_df)
-        print("Applying cohort time window filtering to final dataset...")
+        logger.debug("Applying cohort time window filtering to final dataset")
         
         # Merge with cohort_df to get time windows
         result_df = pd.merge(
@@ -1126,8 +1404,8 @@ def _create_wide_dataset(
         
         # Drop the time window columns
         result_df = result_df.drop(columns=['start_time', 'end_time'])
-        
-        print(f"  Final time filtering: {pre_filter_count} → {len(result_df)} records")
+
+        logger.info(f"  Final time filtering: {pre_filter_count} → {len(result_df)} records")
     
     # Remove duplicate columns
     result_df = result_df.loc[:, ~result_df.columns.duplicated()]
@@ -1136,22 +1414,21 @@ def _create_wide_dataset(
     result_df['date'] = pd.to_datetime(result_df['event_time']).dt.date
     result_df = result_df.sort_values(['hospitalization_id', 'event_time']).reset_index(drop=True)
     result_df['day_number'] = result_df.groupby('hospitalization_id')['date'].rank(method='dense').astype(int)
-    result_df['hosp_id_day_key'] = (result_df['hospitalization_id'].astype(str) + '_day_' + 
+    result_df['hosp_id_day_key'] = (result_df['hospitalization_id'].astype(str) + '_day_' +
                                     result_df['day_number'].astype(str))
-    
-    print("    === SPECIAL: MISSING COLUMNS ===")
+
+    logger.info("    === SPECIAL: MISSING COLUMNS ===")
     # Add missing columns for requested categories
     _add_missing_columns(result_df, category_filters, tables_to_load)
-    print("")
-    
-    print("    4.S.6: Final cleanup")
+
+    logger.info("    4.S.6: Final cleanup")
     # Clean up
     columns_to_drop = ['combo_id', 'date']
     result_df = result_df.drop(columns=[col for col in columns_to_drop if col in result_df.columns])
-    print("           - Removing duplicate columns")
-    print("           - Dropping temporary columns (combo_id, date)")
+    logger.debug("           - Removing duplicate columns")
+    logger.debug("           - Dropping temporary columns (combo_id, date)")
 
-    print(f"           - Wide dataset created: {len(result_df)} records with {len(result_df.columns)} columns")
+    logger.info(f"           - Wide dataset created: {len(result_df)} records with {len(result_df.columns)} columns")
     
     return result_df
 
@@ -1166,8 +1443,12 @@ def _add_missing_columns(
     if not category_filters:
         return
 
-    # Medication tables that might have unit-aware column names
-    medication_tables = ['medication_admin_continuous', 'medication_admin_intermittent']
+    # Get medication tables from config
+    config = _load_wide_tables_config()
+    medication_tables = []
+    for table_name, table_config in config.get('tables', {}).items():
+        if table_config.get('supports_unit_conversion', False):
+            medication_tables.append(table_name)
 
     for table_name, categories in category_filters.items():
         if table_name in tables_loaded and categories:
@@ -1180,15 +1461,15 @@ def _add_missing_columns(
                     if not pattern_matches and category not in df.columns:
                         # No unit-aware column or exact match found, add empty column
                         df[category] = np.nan
-                        print(f"           - Added missing column: {category}")
+                        logger.debug(f"           - Added missing column: {category}")
                     elif pattern_matches:
                         # Found unit-aware columns, don't add empty column
-                        print(f"           - Found unit-aware columns for {category}: {pattern_matches}")
+                        logger.debug(f"           - Found unit-aware columns for {category}: {pattern_matches}")
                 else:
                     # For non-medication tables, use exact matching as before
                     if category not in df.columns:
                         df[category] = np.nan
-                        print(f"           - Added missing column: {category}")
+                        logger.debug(f"           - Added missing column: {category}")
 
 
 def _process_in_batches(
@@ -1220,9 +1501,8 @@ def _process_in_batches(
     
     for batch_idx, batch_hosp_ids in enumerate(iterator):
         try:
-            print(f"    4.B.{batch_idx + 1}: Processing batch {batch_idx + 1}/{len(batches)}")
-            print(f"             - {len(batch_hosp_ids)} hospitalizations in batch")
-            print("")
+            logger.info(f"    4.B.{batch_idx + 1}: Processing batch {batch_idx + 1}/{len(batches)}")
+            logger.debug(f"             - {len(batch_hosp_ids)} hospitalizations in batch")
             
             # Filter base tables for this batch
             batch_hosp_df = hospitalization_df[hospitalization_df['hospitalization_id'].isin(batch_hosp_ids)]
@@ -1257,27 +1537,26 @@ def _process_in_batches(
             
             if batch_result is not None and len(batch_result) > 0:
                 batch_results.append(batch_result)
-                print(f"             - Batch {batch_idx + 1} completed: {len(batch_result)} records")
+                logger.info(f"             - Batch {batch_idx + 1} completed: {len(batch_result)} records")
             
             # Clean up after batch
             import gc
             gc.collect()
             
         except Exception as e:
-            logger.error(f"Error processing batch {batch_idx + 1}: {str(e)}")
-            print(f"Warning: Failed to process batch {batch_idx + 1}: {str(e)}")
+            logger.error(f"Failed to process batch {batch_idx + 1}: {str(e)}")
             continue
-    
+
     # Combine results
     if batch_results:
-        print(f"             - Combining {len(batch_results)} batch results...")
+        logger.info(f"             - Combining {len(batch_results)} batch results")
         final_df = pd.concat(batch_results, ignore_index=True)
-        print(f"             - Final dataset: {len(final_df)} records with {len(final_df.columns)} columns")
+        logger.info(f"             - Final dataset: {len(final_df)} records with {len(final_df.columns)} columns")
         
         if save_to_data_location:
             _save_dataset(final_df, clif_instance.data_directory, output_filename, output_format)
         
         return final_df if return_dataframe else None
     else:
-        print("No data processed successfully")
+        logger.error("No data processed successfully")
         return None

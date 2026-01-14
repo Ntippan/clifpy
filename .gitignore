@@ -7,7 +7,9 @@ dev/requirements.txt
 /archive
 *.csv
 !tests/fixtures/*/*.csv
- 
+research_config.yaml
+
+
 build/
 dist/
 *.egg-info/
@@ -17,7 +19,8 @@ __pycache__/
 
 # Virtual environment
 .venv/
-.pyclif_dev/
+venv/
+.venv*/
 .claude
 todo.md
 
@@ -32,13 +35,14 @@ context7.json
 # visualization
 output/
 
-config/
+# config/
+config/config.yaml
 site/
 .serena/
 .pytest_cache
 env.txt
 
-*/__marimo__
+*__marimo__
 #AI dev files
 marimo.md
 claude.md
@@ -47,3 +51,6 @@ codex.md
 cline.md
 rules.md
 kilo.md
+
+
+clif_config.json

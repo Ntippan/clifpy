@@ -1,8 +1,5 @@
 table_name: medication_admin_intermittent
-composite_keys:
-- hospitalization_id
-- med_order_id
-- admin_dttm
+
 columns:
 - name: hospitalization_id
   data_type: VARCHAR
@@ -11,7 +8,7 @@ columns:
   is_group_column: false
 - name: med_order_id
   data_type: VARCHAR
-  required: true
+  required: false
   is_category_column: false
   is_group_column: false
 - name: admin_dttm
@@ -176,7 +173,6 @@ columns:
   - sulbactam_durlobactam
   - sulfadiazine
   - sulfadiazine_trimethoprim
-  - sulfamethoxazole
   - sulfisoxazole
   - tedizolid
   - telavancin
@@ -208,7 +204,7 @@ columns:
   - anxiolytic
   - car_t
   - other
-  - paralytic
+  - paralytics
   - sedation
   - steroid
   - vasopressor
@@ -222,6 +218,12 @@ columns:
   required: true
   is_category_column: true
   is_group_column: false
+  permissible_values:
+  - enteral
+  - im 
+  - iv
+  - buccal_sublingual
+  - intrapleural
 - name: med_dose
   data_type: FLOAT
   required: true
@@ -242,3 +244,39 @@ columns:
   required: true
   is_category_column: true
   is_group_column: false
+  permissible_values:
+   - given
+   - bolus
+   - not_given 
+   - other
+- name: mar_action_group
+  data_type: VARCHAR
+  required: true
+  is_category_column: false
+  is_group_column: true
+  permissible_values: 
+    - administered
+    - not_administered
+    - other
+
+
+required_columns:
+  - hospitalization_id
+  - admin_dttm
+  - med_category
+  - med_group
+  - med_route_category
+  - med_dose
+  - med_dose_unit
+  - mar_action_category
+  - mar_action_group
+
+
+category_columns:
+  - med_category
+  - med_route_category
+  - mar_action_category
+
+group_columns:
+  - med_group
+  - mar_action_group

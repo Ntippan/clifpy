@@ -8,14 +8,17 @@ It handles common functionality including data loading, validation, and reportin
 import os
 import logging
 import pandas as pd
+import polars as pl
 import yaml
-from typing import Optional, List, Dict, Any
+import numpy as np
+from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
 from datetime import datetime
 
 from ..utils.io import load_data
 from ..utils import validator
 from ..utils.config import get_config_or_params
+from ..utils.logging_config import setup_logging
 
 
 class BaseTable:
@@ -82,50 +85,56 @@ class BaseTable:
             output_directory = os.path.join(os.getcwd(), 'output')
         self.output_directory = output_directory
         os.makedirs(self.output_directory, exist_ok=True)
-        
+
+        # Initialize centralized logging
+        setup_logging(output_directory=self.output_directory)
+
         # Derive snake_case table name from PascalCase class name
         # Example: Adt -> adt, RespiratorySupport -> respiratory_support
         self.table_name = ''.join(['_' + c.lower() if c.isupper() else c for c in self.__class__.__name__]).lstrip('_')
-        
+
         # Initialize data and validation state
         self.df: Optional[pd.DataFrame] = data
         self.errors: List[Dict[str, Any]] = []
         self.schema: Optional[Dict[str, Any]] = None
+        self.outlier_config: Optional[Dict[str, Any]] = None
         self._validated: bool = False
-        
-        # Setup logging
+
+        # Setup table-specific logging
         self._setup_logging()
-        
+
         # Load schema
         self._load_schema()
+
+        # Load outlier config
+        self._load_outlier_config()
         
-    
+
     def _setup_logging(self):
-        """Set up logging for this table."""
-        # Create logger
-        self.logger = logging.getLogger(f'pyclif.{self.table_name}')
-        self.logger.setLevel(logging.INFO)
-        
-        # Remove existing handlers to avoid duplicates
-        self.logger.handlers = []
-        
-        # Create file handler
-        log_file = os.path.join(
-            self.output_directory, 
-            f'validation_log_{self.table_name}.log'
-        )
-        file_handler = logging.FileHandler(log_file, mode='w')
-        file_handler.setLevel(logging.INFO)
-        
-        # Create formatter
-        formatter = logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-        )
-        file_handler.setFormatter(formatter)
-        
-        # Add handler to logger
-        self.logger.addHandler(file_handler)
-        
+        """Set up table-specific logging (supplementary to centralized logs)."""
+        # Get logger from centralized system
+        self.logger = logging.getLogger(f'clifpy.tables.{self.table_name}')
+
+        # Add supplementary file handler for table-specific validation logs
+        # These go to output/logs/validation_log_{table}.log in addition to main logs
+        log_dir = os.path.join(self.output_directory, 'logs')
+        os.makedirs(log_dir, exist_ok=True)
+
+        log_file = os.path.join(log_dir, f'validation_log_{self.table_name}.log')
+
+        # Check if this handler already exists (avoid duplicates)
+        existing_handlers = [h for h in self.logger.handlers
+                           if isinstance(h, logging.FileHandler) and h.baseFilename == log_file]
+
+        if not existing_handlers:
+            file_handler = logging.FileHandler(log_file, mode='w')
+            file_handler.setLevel(logging.INFO)
+            formatter = logging.Formatter(
+                '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+            )
+            file_handler.setFormatter(formatter)
+            self.logger.addHandler(file_handler)
+
         # Log initialization
         self.logger.info(f"Initialized {self.table_name} table")
         self.logger.info(f"Data directory: {self.data_directory}")
@@ -145,25 +154,37 @@ class BaseTable:
                 schema_dir,
                 f'{self.table_name}_schema.yaml'
             )
-            
+
             # Check if schema file exists
             if not os.path.exists(schema_file):
                 self.logger.warning(f"Schema file not found: {schema_file}")
                 return
-            
+
             # Load YAML schema
             with open(schema_file, 'r') as f:
                 self.schema = yaml.safe_load(f)
-            
+
             self.logger.info(f"Loaded schema from {schema_file}")
-            
+
         except Exception as e:
             self.logger.error(f"Error loading schema: {str(e)}")
             self.schema = None
+
+    def _load_outlier_config(self):
+        """Load the outlier configuration for validation."""
+        try:
+            self.outlier_config = validator.load_outlier_config()
+            if self.outlier_config:
+                self.logger.info("Loaded outlier configuration")
+            else:
+                self.logger.warning("Could not load outlier configuration")
+        except Exception as e:
+            self.logger.error(f"Error loading outlier config: {str(e)}")
+            self.outlier_config = None
     
     @classmethod
     def from_file(
-        cls, 
+        cls,
         data_directory: Optional[str] = None,
         filetype: Optional[str] = None,
         timezone: Optional[str] = None,
@@ -171,7 +192,8 @@ class BaseTable:
         output_directory: Optional[str] = None,
         sample_size: Optional[int] = None,
         columns: Optional[List[str]] = None,
-        filters: Optional[Dict[str, Any]] = None
+        filters: Optional[Dict[str, Any]] = None,
+        verbose: bool = False
     ) -> 'BaseTable':
         """
         Load data from file and create a table instance.
@@ -194,6 +216,8 @@ class BaseTable:
             Specific columns to load
         filters : Dict, optional
             Filters to apply when loading
+        verbose : bool, optional
+            If True, show detailed loading messages. Default is False
             
         Notes
         -----
@@ -222,13 +246,14 @@ class BaseTable:
         
         # Load data using existing io utility
         data = load_data(
-            table_name, 
-            config['data_directory'], 
-            config['filetype'], 
+            table_name,
+            config['data_directory'],
+            config['filetype'],
             sample_size=sample_size,
             columns=columns,
             filters=filters,
-            site_tz=config['timezone']
+            site_tz=config['timezone'],
+            verbose=verbose
         )
         
         # Create instance with loaded data
@@ -243,9 +268,9 @@ class BaseTable:
     def validate(self):
         """
         Run comprehensive validation on the data.
-        
+
         This method runs all validation checks including:
-        
+
         - Schema validation (required columns, data types, categories)
         - Missing data analysis
         - Duplicate checking
@@ -254,42 +279,39 @@ class BaseTable:
         """
         if self.df is None:
             self.logger.warning("No dataframe to validate")
-            print("No dataframe to validate.")
             return
-        
+
         self.logger.info("Starting validation")
         self.errors = []
         self._validated = True
-        
+
         try:
             # Run basic schema validation
             if self.schema:
                 self.logger.info("Running schema validation")
                 schema_errors = validator.validate_dataframe(self.df, self.schema)
                 self.errors.extend(schema_errors)
-                
+
                 if schema_errors:
                     self.logger.warning(f"Schema validation found {len(schema_errors)} errors")
                 else:
                     self.logger.info("Schema validation passed")
-            
+
             # Run enhanced validations (these will be implemented in Phase 3)
             self._run_enhanced_validations()
-            
+
             # Run table-specific validations (can be overridden in child classes)
             self._run_table_specific_validations()
-            
+
             # Log validation results
             if not self.errors:
                 self.logger.info("Validation completed successfully")
-                print("Validation completed successfully.")
             else:
-                self.logger.warning(f"Validation completed with {len(self.errors)} error(s)")
-                print(f"Validation completed with {len(self.errors)} error(s). See `errors` attribute.")
-                
+                self.logger.warning(f"Validation completed with {len(self.errors)} error(s). See `errors` attribute.")
+
                 # Save errors to CSV
                 self._save_validation_errors()
-                
+
         except Exception as e:
             self.logger.error(f"Error during validation: {str(e)}")
             self.errors.append({
@@ -410,7 +432,22 @@ class BaseTable:
             if existing_id_cols:
                 cohort_sizes = validator.calculate_cohort_sizes(self.df, existing_id_cols)
                 self.logger.info(f"Cohort sizes: {cohort_sizes}")
-                
+
+            # 10. Validate numeric ranges for outliers
+            if self.outlier_config:
+                self.logger.info("Validating numeric ranges for outliers")
+                outlier_results = validator.validate_numeric_ranges_from_config(
+                    self.df,
+                    self.table_name,
+                    self.schema,
+                    self.outlier_config
+                )
+                if outlier_results:
+                    self.errors.extend(outlier_results)
+                    self.logger.warning(f"Found {len(outlier_results)} outlier summaries")
+                else:
+                    self.logger.info("No outliers detected")
+
         except Exception as e:
             self.logger.error(f"Error in enhanced validations: {str(e)}")
             self.errors.append({
@@ -451,13 +488,13 @@ class BaseTable:
     def isvalid(self) -> bool:
         """
         Check if the data is valid based on the last validation run.
-        
+
         Returns:
             bool: True if validation has been run and no errors were found,
                   False if validation found errors or hasn't been run yet
         """
         if not self._validated:
-            print("Validation has not been run yet. Please call validate() first.")
+            self.logger.warning("Validation has not been run yet. Please call validate() first.")
             return False
         return not self.errors
     
@@ -515,3 +552,339 @@ class BaseTable:
             
         except Exception as e:
             self.logger.error(f"Error saving summary: {str(e)}")
+
+    def analyze_categorical_distributions(self, save: bool = True) -> Dict[str, pd.DataFrame]:
+        """
+        Analyze distributions of categorical variables.
+
+        For each categorical variable, returns the distribution of categories
+        based on unique hospitalization_id (or patient_id if hospitalization_id is not present).
+
+        Parameters
+        ----------
+        save : bool, default=True
+            If True, saves distribution data to CSV files in the output directory.
+
+        Returns
+        -------
+        Dict[str, pd.DataFrame]
+            Dictionary where keys are categorical column names and values are
+            DataFrames with category distributions (unique ID counts and %).
+        """
+        if self.df is None:
+            self.logger.warning("No dataframe to analyze")
+            return {}
+
+        if not self.schema:
+            self.logger.warning("No schema available for categorical analysis")
+            return {}
+
+        # Determine ID column to use (prefer hospitalization_id)
+        if 'hospitalization_id' in self.df.columns:
+            id_col = 'hospitalization_id'
+        elif 'patient_id' in self.df.columns:
+            id_col = 'patient_id'
+        else:
+            self.logger.warning("No hospitalization_id or patient_id column found")
+            return {}
+
+        # Get categorical columns from schema
+        categorical_columns = [
+            col['name'] for col in self.schema.get('columns', [])
+            if col.get('is_category_column', False) and col['name'] in self.df.columns
+        ]
+
+        if not categorical_columns:
+            self.logger.info("No categorical columns found in schema")
+            return {}
+
+        results = {}
+
+        for col in categorical_columns:
+            try:
+                # Count unique IDs per category
+                id_counts = self.df.groupby(col, dropna=False)[id_col].nunique().sort_values(ascending=False)
+                # Calculate % as (unique IDs in category) / (total unique IDs in entire table)
+                total_unique_ids = self.df[id_col].nunique()
+                percent = (id_counts / total_unique_ids * 100).round(2)
+
+                distribution_df = pd.DataFrame({
+                    'category': id_counts.index,
+                    'count': id_counts.values,
+                    '%': percent.values
+                })
+
+                results[col] = distribution_df
+
+                # Save to CSV if requested
+                if save:
+                    csv_filename = f'categorical_dist_{self.table_name}_{col}.csv'
+                    csv_path = os.path.join(self.output_directory, csv_filename)
+                    distribution_df.to_csv(csv_path, index=False)
+                    self.logger.info(f"Saved distribution data to {csv_path}")
+
+                self.logger.info(f"Analyzed categorical distribution for {col}")
+
+            except Exception as e:
+                self.logger.error(f"Error analyzing categorical distribution for {col}: {str(e)}")
+                continue
+
+        return results
+
+    def plot_categorical_distributions(self, columns: Optional[List[str]] = None, figsize: Tuple[int, int] = (10, 6), save: bool = True, dpi: int = 300):
+        """
+        Create bar plots for categorical variable distributions.
+
+        Counts unique hospitalization_id (or patient_id if hospitalization_id is not present)
+        for each category.
+
+        Parameters
+        ----------
+        columns : List[str], optional
+            Specific categorical columns to plot. If None, plots all categorical columns.
+        figsize : Tuple[int, int], default=(10, 6)
+            Figure size for each plot (width, height).
+        save : bool, default=True
+            If True, saves plots to output directory as PNG files.
+        dpi : int, default=300
+            Resolution for saved plots (dots per inch).
+
+        Returns
+        -------
+        Dict[str, Figure]
+            Dictionary where keys are categorical column names and values are
+            matplotlib Figure objects.
+        """
+        import matplotlib.pyplot as plt
+
+        if self.df is None:
+            self.logger.warning("No dataframe to plot")
+            return {}
+
+        if not self.schema:
+            self.logger.warning("No schema available for categorical plotting")
+            return {}
+
+        # Determine ID column to use (prefer hospitalization_id)
+        if 'hospitalization_id' in self.df.columns:
+            id_col = 'hospitalization_id'
+        elif 'patient_id' in self.df.columns:
+            id_col = 'patient_id'
+        else:
+            self.logger.warning("No hospitalization_id or patient_id column found")
+            return {}
+
+        # Get categorical columns from schema
+        categorical_columns = [
+            col['name'] for col in self.schema.get('columns', [])
+            if col.get('is_category_column', False) and col['name'] in self.df.columns
+        ]
+
+        if not categorical_columns:
+            self.logger.info("No categorical columns found in schema")
+            return {}
+
+        # Filter to requested columns if specified
+        if columns is not None:
+            categorical_columns = [col for col in categorical_columns if col in columns]
+
+        if not categorical_columns:
+            self.logger.warning("No matching categorical columns found")
+            return {}
+
+        plots = {}
+
+        for col in categorical_columns:
+            try:
+                # Count unique IDs per category
+                id_counts = self.df.groupby(col, dropna=False)[id_col].nunique().sort_values(ascending=False)
+
+                # Create modern bar plot
+                fig, ax = plt.subplots(figsize=figsize, facecolor='white')
+
+                # Use colorblind-friendly color palette (cividis)
+                colors = plt.cm.cividis(np.linspace(0.3, 0.9, len(id_counts)))
+                bars = ax.bar(range(len(id_counts)), id_counts.values, color=colors, edgecolor='white', linewidth=1.5)
+
+                # Styling
+                ax.set_xlabel('Category', fontsize=12, fontweight='bold', color='#333333')
+                ax.set_ylabel(f'Unique {id_col} counts', fontsize=12, fontweight='bold', color='#333333')
+                ax.set_title(f'Distribution of {col}', fontsize=14, fontweight='bold', pad=20, color='#1a1a1a')
+                ax.set_xticks(range(len(id_counts)))
+                ax.set_xticklabels([str(x) for x in id_counts.index], rotation=45, ha='right', fontsize=10)
+
+                # Remove top and right spines
+                ax.spines['top'].set_visible(False)
+                ax.spines['right'].set_visible(False)
+                ax.spines['left'].set_color('#cccccc')
+                ax.spines['bottom'].set_color('#cccccc')
+
+                # Add grid for readability
+                ax.yaxis.grid(True, linestyle='--', alpha=0.3, color='#cccccc')
+                ax.set_axisbelow(True)
+
+                # Add value labels on top of bars (adjust font size and rotation based on number of categories)
+                num_categories = len(id_counts)
+                if num_categories <= 10:
+                    label_fontsize = 9
+                    label_rotation = 0
+                elif num_categories <= 20:
+                    label_fontsize = 7
+                    label_rotation = 45
+                else:
+                    label_fontsize = 6
+                    label_rotation = 90
+
+                for i, (bar, value) in enumerate(zip(bars, id_counts.values)):
+                    height = bar.get_height()
+                    ax.text(bar.get_x() + bar.get_width()/2., height,
+                           f'{int(value)}',
+                           ha='center', va='bottom', fontsize=label_fontsize,
+                           color='#333333', rotation=label_rotation)
+
+                plt.tight_layout()
+
+                # Save plot if requested
+                if save:
+                    plot_filename = f'categorical_dist_{self.table_name}_{col}.png'
+                    plot_path = os.path.join(self.output_directory, plot_filename)
+                    fig.savefig(plot_path, dpi=dpi, bbox_inches='tight')
+                    self.logger.info(f"Saved plot to {plot_path}")
+
+                plots[col] = fig
+
+                self.logger.info(f"Created plot for {col}")
+
+            except Exception as e:
+                self.logger.error(f"Error creating plot for {col}: {str(e)}")
+                continue
+
+        return plots
+
+    def calculate_stratified_ecdf(
+        self,
+        value_column: str,
+        category_column: str,
+        category_values: Optional[List[str]] = None,
+        save: bool = True
+    ) -> Optional[List['pl.DataFrame']]:
+        """
+        Calculate ECDF for a continuous variable stratified by categories using loaded DataFrame (self.df).
+    
+        Parameters
+        ----------
+        value_column : str
+            Name of the continuous/numeric column to calculate ECDF for.
+        category_column : str
+            Name of the categorical column to stratify by.
+        category_values : List[str], optional
+            Specific category values to include. If None, uses permissible values from schema,
+            or all unique values in the data if schema doesn't specify permissible values.
+        save : bool, default=True
+            If True, saves stratified ECDF data to CSV files (one per category).
+    
+        Returns
+        -------
+        List[pl.DataFrame] or None
+            List of DataFrames (one per category), each with x-values and their corresponding cumulative probabilities.
+            If save=True, saves the resulting DataFrame to CSV.
+        """
+        import polars as pl
+    
+        # Check if self.df is loaded
+        if self.df is None:
+            self.logger.error("Loaded dataframe (self.df) is not available.")
+            return None
+    
+        # Convert to Polars DataFrame if it's not already
+        if not isinstance(self.df, pl.DataFrame):
+            try:
+                df_pl = pl.from_pandas(self.df)
+            except Exception as e:
+                self.logger.error(f"Could not convert self.df to Polars DataFrame: {str(e)}")
+                return None
+        else:
+            df_pl = self.df
+    
+        # Check if columns exist
+        columns = df_pl.columns
+        if value_column not in columns:
+            self.logger.error(f"Value column '{value_column}' not found in dataframe")
+            return None
+        if category_column not in columns:
+            self.logger.error(f"Category column '{category_column}' not found in dataframe")
+            return None
+    
+        # Determine which category values to use
+        if category_values is None:
+            # Try permissible values from schema
+            category_values = None
+            if self.schema:
+                for col_def in self.schema.get('columns', []):
+                    if col_def.get('name') == category_column:
+                        category_values = col_def.get('permissible_values')
+                        if category_values:
+                            self.logger.info(f"Using permissible values from schema for {category_column}")
+                        break
+            # Otherwise use all unique values from data
+            if not category_values:
+                category_values = (
+                    df_pl
+                    .select(pl.col(category_column).drop_nulls().unique())
+                    .to_series()
+                    .to_list()
+                )
+                self.logger.info(f"Using all unique values from data for {category_column}")
+    
+        all_ecdf_rows = []
+    
+        for category in category_values:
+            try:
+                # Filter data for this category
+                cat_df = (
+                    df_pl
+                    .filter(pl.col(category_column) == category)
+                    .select([pl.col(value_column)])
+                    .drop_nulls()
+                    .sort(value_column)
+                )
+    
+                n = cat_df.shape[0]
+                if n == 0:
+                    self.logger.warning(f"No valid data for category '{category}'")
+                    continue
+    
+                # Calculate ECDF: each value gets rank = position, cumulative_probability = rank/n
+                ecdf_df = cat_df.with_columns([
+                    (pl.arange(1, n + 1) / n).alias('cumulative_probability'),
+                ])
+                # Add category for later clarity
+                ecdf_df = ecdf_df.with_columns([
+                    pl.lit(category).alias(category_column)
+                ])
+    
+                all_ecdf_rows.append(ecdf_df)
+    
+                self.logger.info(f"Calculated ECDF for {category_column}={category} with {n} measurements")
+    
+            except Exception as e:
+                self.logger.error(f"Error calculating ECDF for category '{category}': {str(e)}")
+                continue
+    
+        if not all_ecdf_rows:
+            self.logger.warning("No valid ECDF data for any category.")
+            return None
+    
+        # Concatenate all
+        all_ecdf_pl = pl.concat(all_ecdf_rows)
+    
+        if save:
+            csv_filename = f'ecdf_{self.table_name}_{value_column}_by_{category_column}.csv'
+            csv_path = os.path.join(self.output_directory, csv_filename)
+            try:
+                all_ecdf_pl.write_csv(csv_path)
+                self.logger.info(f"Saved ECDF data for all categories to {csv_path}")
+            except Exception as e:
+                self.logger.error(f"Failed to save ECDF CSV: {str(e)}")
+    
+        return all_ecdf_rows

@@ -1,9 +1,4 @@
 table_name: labs
-composite_keys:
-  - hospitalization_id
-  - lab_result_dttm
-  - lab_category
-  - lab_specimen_category
 
 columns:
   - name: hospitalization_id
@@ -33,18 +28,16 @@ columns:
     is_group_column: false
   - name: lab_order_category
     data_type: VARCHAR
-    required: false
+    required: true
     is_category_column: true
     is_group_column: false
     permissible_values:
-      - ABG
-      - BMP
-      - CBC
-      - Coags
-      - LFT
-      - Lactic Acid
-      - Misc
-      - VBG
+      - blood_gas
+      - bmp
+      - cbc
+      - coags
+      - lft
+      - misc
   - name: lab_name
     data_type: VARCHAR
     required: false
@@ -91,6 +84,7 @@ columns:
       - neutrophils_percent
       - neutrophils_absolute
       - pco2_arterial
+      - po2_arterial
       - pco2_venous
       - ph_arterial
       - ph_venous
@@ -119,7 +113,7 @@ columns:
     is_group_column: false
   - name: reference_unit
     data_type: VARCHAR
-    required: false
+    required: true
     is_category_column: false
     is_group_column: false
   - name: lab_specimen_name
@@ -151,23 +145,22 @@ required_columns:
   - lab_category
   - lab_order_category
   - lab_value
-  - lab_value_numeric
   - reference_unit
 
 category_columns:
   - lab_order_category
   - lab_category
-  - lab_specimen_category
+
 
 group_columns: []
 
 lab_reference_units:
   albumin: [g/dL]
-  alkaline_phosphatase: [U/L]
-  alt: [U/L]
-  ast: [U/L]
+  alkaline_phosphatase: [U/L, iU/L, '[iU]/L']
+  alt: [U/L, iU/L, '[iU]/L']
+  ast: [U/L, iU/L, '[iU]/L']
   basophils_percent: ['%']
-  basophils_absolute: [10^3/μL]
+  basophils_absolute: [10^3/uL, 10^3/μL]
   bicarbonate: [mmol/L]
   bilirubin_total: [mg/dL]
   bilirubin_conjugated: [mg/dL]
@@ -179,7 +172,7 @@ lab_reference_units:
   creatinine: [mg/dL]
   crp: [mg/L]
   eosinophils_percent: ['%']
-  eosinophils_absolute: [10^3/μL]
+  eosinophils_absolute: [10^3/uL, 10^3/μL]
   esr: [mm/hour]
   ferritin: [ng/mL]
   glucose_fingerstick: [mg/dL]
@@ -188,19 +181,20 @@ lab_reference_units:
   phosphate: [mg/dL]
   inr: [(no units)]
   lactate: [mmol/L]
-  ldh: [U/L]
+  ldh: [U/L, iU/L, '[iU]/L']
   lymphocytes_percent: ['%']
-  lymphocytes_absolute: [10^3/μL]
+  lymphocytes_absolute: [10^3/uL, 10^3/μL]
   magnesium: [mg/dL]
   monocytes_percent: ['%']
-  monocytes_absolute: [10^3/μL]
+  monocytes_absolute: [10^3/uL, 10^3/μL]
   neutrophils_percent: ['%']
-  neutrophils_absolute: [10^3/μL]
+  neutrophils_absolute: [10^3/uL, 10^3/μL]
   pco2_arterial: [mmHg]
+  po2_arterial: [mmHg]
   pco2_venous: [mmHg]
   ph_arterial: [(no units)]
   ph_venous: [(no units)]
-  platelet_count: [10^3/μL]
+  platelet_count: [10^3/uL, 10^3/μL]
   potassium: [mmol/L]
   procalcitonin: [ng/mL]
   pt: [sec]
@@ -212,4 +206,4 @@ lab_reference_units:
   total_protein: [g/dL]
   troponin_i: [ng/L]
   troponin_t: [ng/L]
-  wbc: [10^3/μL]
+  wbc: [10^3/uL, 10^3/μL]
